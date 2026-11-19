@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .concurrency import MinutePeakTracker, build_concurrency_report, utc_iso
 from .config import Settings
 from .probe import Probe
 from .proxy import ConnectProxy
@@ -33,18 +34,28 @@ class ProbePayload(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     storage = Storage(settings.db_path)
-    proxy = ConnectProxy(settings, storage)
+    concurrency = MinutePeakTracker(storage)
+    proxy = ConnectProxy(settings, storage, concurrency=concurrency)
     probe = Probe(settings, storage)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await storage.open()
         await storage.seed_if_empty(settings.bootstrap_rules)
+        concurrency.start_sync()
         await proxy.start()
+        await concurrency.start()
         try:
             yield
         finally:
+            # Flush minutes that fully ended while running, stop the ticker,
+            # then let live tunnels end (which records their final interval)
+            # and flush once more. Only fully observed minutes are ever saved.
+            await concurrency.flush()
+            await concurrency.stop()
             await proxy.stop()
+            await concurrency.flush()
+            concurrency.close()
             await storage.close()
 
     app = FastAPI(
@@ -58,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.storage = storage
     app.state.proxy = proxy
     app.state.probe = probe
+    app.state.concurrency = concurrency
 
     MAX_API_BODY = 512 * 1024
 
@@ -102,6 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "version": __version__,
             "proxy_port": settings.proxy_port,
             "active_tunnels": proxy.active_tunnel_count(),
+            "minute_peak_ticker": concurrency.running,
         }
 
     @app.get("/api/config")
@@ -192,6 +205,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         summary = await storage.summary()
         summary["active_tunnels"] = proxy.active_tunnel_count()
         return summary
+
+    # -- tunnel concurrency ------------------------------------------------
+
+    @app.get("/api/concurrency")
+    async def concurrency_report(
+        hours: int = Query(default=24, ge=1, le=24),
+    ) -> dict[str, Any]:
+        """Peak concurrent forwarding tunnels per completed UTC minute."""
+
+        report = await build_concurrency_report(storage, hours=hours)
+        report["collecting_since_utc"] = (
+            utc_iso(concurrency.started_at) if concurrency.started_at is not None else None
+        )
+        report["last_finalized_minute_utc"] = (
+            utc_iso(concurrency.last_finalized_minute_start)
+            if concurrency.last_finalized_minute_start is not None
+            else None
+        )
+        report["active_tunnels"] = proxy.active_tunnel_count()
+        return report
 
     @app.get("/api/admissions/{admission_id}")
     async def admission_detail(admission_id: int) -> dict[str, Any]:

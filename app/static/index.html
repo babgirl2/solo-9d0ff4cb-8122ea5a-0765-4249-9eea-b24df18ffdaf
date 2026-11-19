@@ -91,6 +91,20 @@
   .pager { display: flex; gap: 8px; justify-content: flex-end; align-items: center; margin-top: 12px; }
   .pager span { font-size: 12px; color: var(--muted); }
   .toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; z-index: 10; }
+  .bars {
+    display: flex; align-items: flex-end; gap: 1px; height: 96px; padding: 6px;
+    background: #0c1117; border: 1px solid var(--line); border-radius: 7px;
+    overflow: hidden;
+  }
+  .bars .bar { flex: 1 1 auto; min-width: 1px; height: 2px; background: #24527a; border-radius: 1px 1px 0 0; }
+  .bars .bar.has { background: var(--accent); }
+  .bars .bar.missing { height: 2px; background: #5a4a14; }
+  .concurrency-table { max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; }
+  .concurrency-table table { border-collapse: separate; border-spacing: 0; }
+  .concurrency-table thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+  .peak { font-family: var(--mono); font-size: 13px; }
+  .peak.nonzero { color: var(--accent); font-weight: 600; }
+  .minute-missing { color: var(--warn); }
 </style>
 </head>
 <body>
@@ -182,6 +196,32 @@
       </div>
     </section>
 
+    <section class="card span2">
+      <h2>隧道并发峰值（最近 24 小时 · 每 UTC 分钟）<span class="hint" id="concHint">加载中…</span></h2>
+      <div class="body">
+        <div class="stats" id="concStats" style="margin-bottom:14px"></div>
+        <div class="bars" id="concBars" aria-hidden="true"></div>
+        <p class="mut" style="font-size:12px;margin:10px 0 12px">
+          按隧道实际开始转发（代理返回 200 后）到最后一向停止转发的时刻计算；跨分钟的隧道计入每个覆盖到的分钟，
+          很快关闭的隧道也计入。完整采集且没有隧道的分钟记 0；未采满或未保存的分钟显示为「缺测」，可查的已保存峰值重启后仍在。
+        </p>
+        <div class="row" style="margin-bottom:10px">
+          <div class="tabs" id="concRangeTabs">
+            <button data-hours="1">1 小时</button>
+            <button data-hours="6">6 小时</button>
+            <button data-hours="24" class="active">24 小时</button>
+          </div>
+          <button id="concRefreshBtn" class="small" style="margin-left:auto">刷新</button>
+        </div>
+        <div class="concurrency-table">
+          <table>
+            <thead><tr><th>UTC 分钟</th><th>并发峰值</th><th>状态</th></tr></thead>
+            <tbody id="concBody"><tr><td colspan="3" class="mut">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="card">
       <h2>规则版本历史</h2>
       <div class="body" id="revisions"><span class="mut">加载中…</span></div>
@@ -207,6 +247,7 @@ const state = {
   limit: 20,
   total: 0,
   search: "",
+  concHours: 24,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -403,6 +444,59 @@ async function loadSummary() {
   ).join("");
 }
 
+async function loadConcurrency() {
+  const { ok, data } = await api(`/api/concurrency?hours=${state.concHours}`);
+  if (!ok) { toast("bad", "无法加载并发峰值"); return; }
+  const items = data.items || [];
+  const recorded = items.filter((item) => item.status === "ok");
+
+  // One bar per minute. Missing minutes get a flat warning-coloured stub;
+  // measured minutes scale to the window maximum (0 remains a 2px baseline).
+  const maxPeak = Math.max(1, ...recorded.map((item) => item.peak || 0));
+  $("concBars").innerHTML = items.map((item) => {
+    if (item.status !== "ok") {
+      return `<div class="bar missing" title="${esc(item.minute_start_utc)} · 缺测"></div>`;
+    }
+    const peak = item.peak || 0;
+    const height = peak > 0 ? Math.max(4, Math.round((peak / maxPeak) * 88)) : 2;
+    const cls = peak > 0 ? "bar has" : "bar";
+    return `<div class="${cls}" style="height:${height}px" title="${esc(item.minute_start_utc)} · 峰值 ${peak}"></div>`;
+  }).join("");
+
+  const stats = [
+    ["窗口分钟", data.summary.minutes],
+    ["已记录", data.summary.recorded_minutes],
+    ["缺测", data.summary.missing_minutes],
+    ["非零分钟", data.summary.nonzero_minutes],
+    ["窗口内峰值", data.summary.max_peak ?? "—"],
+    ["当前隧道", data.active_tunnels],
+  ];
+  $("concStats").innerHTML = stats.map(([label, n]) =>
+    `<div class="stat"><div class="n">${esc(n)}</div><div class="l">${esc(label)}</div></div>`
+  ).join("");
+
+  $("concHint").textContent =
+    `峰值 ${data.summary.max_peak ?? "—"} @ ${data.summary.max_peak_minute_utc || "—"} · 已记录 ${data.summary.recorded_minutes}/${data.summary.minutes}`;
+
+  const rows = items.slice().reverse();
+  const body = $("concBody");
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="3" class="mut">暂无数据</td></tr>';
+    return;
+  }
+  body.innerHTML = rows.map((item) => {
+    const minute = esc(item.minute_start_utc.replace("T", " ").replace("Z", ""));
+    if (item.status !== "ok") {
+      return `<tr><td class="mono">${minute}</td><td class="minute-missing">缺测</td>
+        <td><span class="tag error">未完整采集或未保存</span></td></tr>`;
+    }
+    const peak = item.peak;
+    return `<tr><td class="mono">${minute}</td>
+      <td class="peak ${peak > 0 ? "nonzero" : "mut"}">${peak}</td>
+      <td><span class="tag ${peak > 0 ? "connected" : ""}">${peak > 0 ? "有并发" : "零"}</span></td></tr>`;
+  }).join("");
+}
+
 async function parseRules() {
   try {
     const value = JSON.parse($("rulesText").value);
@@ -518,7 +612,16 @@ $("searchInput").addEventListener("input", (event) => {
   }, 250);
 });
 
-$("refreshBtn").addEventListener("click", () => { loadAdmissions(); loadHealth(); });
+$("refreshBtn").addEventListener("click", () => { loadAdmissions(); loadHealth(); loadConcurrency(); });
+$("concRefreshBtn").addEventListener("click", loadConcurrency);
+$("concRangeTabs").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-hours]");
+  if (!btn) return;
+  $("concRangeTabs").querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  state.concHours = parseInt(btn.getAttribute("data-hours"), 10) || 24;
+  loadConcurrency();
+});
 $("prevBtn").addEventListener("click", () => {
   state.offset = Math.max(0, state.offset - state.limit);
   loadAdmissions();
@@ -531,8 +634,12 @@ $("nextBtn").addEventListener("click", () => {
 });
 
 (async function init() {
-  await Promise.all([loadConfig(), loadRules(), loadRevisions(), loadAdmissions(), loadHealth()]);
-  setInterval(() => { loadHealth(); if (state.offset === 0) loadAdmissions(); }, 5000);
+  await Promise.all([loadConfig(), loadRules(), loadRevisions(), loadAdmissions(), loadHealth(), loadConcurrency()]);
+  setInterval(() => {
+    loadHealth();
+    loadConcurrency();
+    if (state.offset === 0) loadAdmissions();
+  }, 5000);
 })();
 </script>
 </body>

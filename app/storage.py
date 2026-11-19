@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS admissions (
 CREATE INDEX IF NOT EXISTS idx_admissions_created ON admissions (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_admissions_decision ON admissions (decision);
 CREATE INDEX IF NOT EXISTS idx_admissions_revision ON admissions (revision);
+
+CREATE TABLE IF NOT EXISTS tunnel_minute_peaks (
+    minute_start INTEGER PRIMARY KEY,
+    peak         INTEGER NOT NULL,
+    saved_at     TEXT    NOT NULL
+);
 """
 
 
@@ -359,6 +365,34 @@ class Storage:
             "offset": offset,
             "items": [self._row_to_admission(row) for row in rows],
         }
+
+    # -- minute concurrency peaks ------------------------------------------
+
+    async def save_minute_peak(self, minute_start: int, peak: int) -> None:
+        """Persist one fully collected UTC minute.
+
+        A saved row is final. ``ON CONFLICT DO NOTHING`` makes a late duplicate
+        (for example two finalisation attempts around shutdown) a no-op rather
+        than letting it overwrite an already queryable peak.
+        """
+
+        async with self._write_lock:
+            await self.writer.execute(
+                "INSERT INTO tunnel_minute_peaks (minute_start, peak, saved_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(minute_start) DO NOTHING",
+                (int(minute_start), int(peak), utc_now()),
+            )
+
+    async def get_minute_peaks(self, start: int, end: int) -> dict[int, int]:
+        """Return saved peaks for minute starts in ``[start, end)``."""
+
+        async with self.reader.execute(
+            "SELECT minute_start, peak FROM tunnel_minute_peaks "
+            "WHERE minute_start >= ? AND minute_start < ?",
+            (int(start), int(end)),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return {int(row["minute_start"]): int(row["peak"]) for row in rows}
 
     async def summary(self) -> dict[str, Any]:
         async with self.reader.execute(

@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
 from .config import Settings
+from .concurrency import MinutePeakTracker
 from .rules import AdmissionDecision, RuleSetSnapshot, is_ipv4_literal, normalize_target_host
 from .storage import Storage
 
@@ -210,12 +211,14 @@ class ConnectProxy:
         resolver: Resolver | None = None,
         dialer: Dialer | None = None,
         clock: Callable[[], float] = time.monotonic,
+        concurrency: MinutePeakTracker | None = None,
     ):
         self.settings = settings
         self.storage = storage
         self.resolver = resolver or SystemResolver(settings.dns_timeout)
         self.dialer = dialer or PinnedDialer()
         self.clock = clock
+        self.concurrency = concurrency
         self._server: asyncio.AbstractServer | None = None
         self._tunnels: dict[int, TunnelState] = {}
         self._background: set[asyncio.Task] = set()
@@ -370,6 +373,10 @@ class ConnectProxy:
                 last_activity=self.clock(),
             )
             self._tunnels[admission_id] = tunnel
+            if self.concurrency is not None:
+                # Forwarding starts here: upstream is dialled and the 200 is
+                # sent, and the pumps are about to run.
+                self.concurrency.tunnel_started(admission_id)
             # Hand ownership of the upstream writer to the tunnel.
             upstream_writer = None
             try:
@@ -445,6 +452,10 @@ class ConnectProxy:
                     target_port=request.port if request else 0,
                 )
         finally:
+            if tunnel is not None and self.concurrency is not None:
+                # Safety net: _finalise normally records this. If a tunnel
+                # handler failed before finalisation, its interval still ends.
+                self.concurrency.tunnel_ended(tunnel.admission_id)
             if upstream_writer is not None:
                 # The upstream connection opened but the client vanished before
                 # the tunnel could start; don't leak the socket.
@@ -645,6 +656,10 @@ class ConnectProxy:
 
     async def _finalise(self, tunnel: TunnelState) -> None:
         duration_ms = int((self.clock() - tunnel.started_at) * 1000)
+        # Forwarding ends when the last direction stops, whatever the reason
+        # (normal close, half-closes, idle timeout, error or shutdown).
+        if self.concurrency is not None:
+            self.concurrency.tunnel_ended(tunnel.admission_id)
         status = {
             "idle_timeout": "idle_timeout",
             "shutdown": "closed",

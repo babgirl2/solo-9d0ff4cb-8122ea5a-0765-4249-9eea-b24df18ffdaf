@@ -3,6 +3,8 @@
 * ``GET /``         – small HTML page, used by the test-connect probe.
 * ``POST /echo``    – echoes the request body back.
 * ``GET /slow``     – trickles bytes with delays, useful for half-close tests.
+* ``GET /hold``     – keeps one tunnel open for N seconds, emitting a line per
+  second; useful for demonstrating a tunnel that spans UTC minute boundaries.
 """
 
 from __future__ import annotations
@@ -29,7 +31,8 @@ async def index() -> str:
   <li>时间：<code>{now}</code></li>
   <li>进程：<code>demo</code></li>
 </ul>
-<p><code>POST /echo</code> 回显请求体；<code>GET /slow</code> 慢速输出。</p>
+<p><code>POST /echo</code> 回显请求体；<code>GET /slow</code> 慢速输出；
+<code>GET /hold?seconds=90</code> 保持隧道跨分钟。</p>
 </body></html>"""
 
 
@@ -45,6 +48,24 @@ async def slow() -> StreamingResponse:
         for index in range(10):
             yield f"chunk {index}\n".encode()
             await asyncio.sleep(0.25)
+
+    return StreamingResponse(generate(), media_type="text/plain")
+
+
+@app.get("/hold")
+async def hold(seconds: int = 90):
+    """Keep the response flowing for ``seconds`` (max 300) with 1 s ticks.
+
+    The connection stays open the whole time, so the proxy sees a tunnel that
+    is still forwarding at every UTC minute boundary it crosses.
+    """
+
+    seconds = max(1, min(int(seconds), 300))
+
+    async def generate():
+        for index in range(seconds):
+            yield f"tick {index} {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n".encode()
+            await asyncio.sleep(1)
 
     return StreamingResponse(generate(), media_type="text/plain")
 
